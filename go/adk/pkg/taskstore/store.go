@@ -210,7 +210,7 @@ func (s *Store) retry(ctx context.Context, call func(context.Context) error) err
 		rpcCtx, cancelRPC := s.callContext(operation)
 		err := call(rpcCtx)
 		cancelRPC()
-		if code := status.Code(err); code != codes.Unavailable && code != codes.DeadlineExceeded {
+		if !retryable(err) {
 			return err
 		}
 		// An attempt cut short by the budget only says that time ran out. Keep
@@ -238,6 +238,20 @@ func (s *Store) retry(ctx context.Context, call func(context.Context) error) err
 		logging.FromContext(ctx).ErrorContext(ctx, "taskstore retries exhausted", "attempts", attempt, "error", last)
 		return last
 	}
+}
+
+// retryable reports an attempt that may not have reached the controller:
+// Unavailable, DeadlineExceeded, or an HTTP 200 without a gRPC status. A proxy
+// that loses its upstream can answer that way, and grpc-go reports it as
+// Unknown. Retrying replays the same mutation, so it is safe either way.
+func retryable(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return true
+	case codes.Unknown:
+		return strings.HasPrefix(status.Convert(err).Message(), "unexpected HTTP status code received from server: 200 ")
+	}
+	return false
 }
 
 // jitter waits between half and all of delay, so runtimes that lost the

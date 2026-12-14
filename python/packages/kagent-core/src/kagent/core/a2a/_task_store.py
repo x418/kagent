@@ -38,6 +38,21 @@ _IDLE_ACTIVITY = "kagent.task_store.idle_activity"
 # Substrate replaces the placeholder with the calling Actor's JWT.
 # Credentials never become part of a runtime snapshot.
 _AUTHORIZATION_METADATA = (("authorization", "Bearer placeholder"),)
+# How grpcio reports a response without a gRPC status, such as an HTTP 200
+# from a proxy that lost its upstream.
+_NO_STATUS_DETAILS = "No status received"
+
+
+def _retryable(error: grpc.aio.AioRpcError) -> bool:
+    """Report an attempt that may not have reached the controller.
+
+    Mirror retryable in go/adk/pkg/taskstore/store.go. Retrying replays the
+    same mutation, which the controller accepts once.
+    """
+    code = error.code()
+    if code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+        return True
+    return code == grpc.StatusCode.UNKNOWN and error.details() == _NO_STATUS_DETAILS
 
 
 class KAgentTaskStore(TaskStore):
@@ -114,7 +129,7 @@ class KAgentTaskStore(TaskStore):
                     metadata=_AUTHORIZATION_METADATA,
                 )
             except grpc.aio.AioRpcError as error:
-                if error.code() not in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED) or attempt == 3:
+                if not _retryable(error) or attempt == 3:
                     raise
                 await asyncio.sleep(0.1 * 2**attempt)
         raise AssertionError("unreachable")

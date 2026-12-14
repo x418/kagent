@@ -45,6 +45,9 @@ class Storage(storerpc.TaskStoreServiceServicer):
         self.dispatch_ids = []
         self.idle_reports = []
         self.idle_error = None
+        self.update_calls = 0
+        # Errors UpdateTask answers with, in order, before it saves.
+        self.update_failures = []
 
     async def CreateTask(self, request, context):
         assert request.session_id == self.session_id
@@ -59,8 +62,12 @@ class Storage(storerpc.TaskStoreServiceServicer):
         return storepb.TaskStoreServiceGetTaskResponse(stored=storepb.StoredTask(task=self.task, version=self.version))
 
     async def UpdateTask(self, request, context):
+        self.update_calls += 1
         self.update_started.set()
         await self.update_release.wait()
+        if self.update_failures:
+            code, details = self.update_failures.pop(0)
+            await context.abort(code, details)
         if self.reject_updates:
             await context.abort(grpc.StatusCode.UNAVAILABLE, "update outage")
         return storepb.TaskStoreServiceUpdateTaskResponse(
@@ -413,6 +420,35 @@ async def test_failed_update_stops_native_execution(runtime):
     assert runner.calls == 1
     assert service.task.status.state == a2a.TASK_STATE_SUBMITTED
     assert not service.settlements
+
+
+async def test_update_retries_a_response_without_grpc_status(runtime):
+    # A proxy that loses its upstream can answer HTTP 200 without a gRPC
+    # status, which grpcio reports as UNKNOWN "No status received". The save
+    # must retry it like UNAVAILABLE instead of failing the turn.
+    service, store, _, _ = runtime
+    context = ServerCallContext()
+    task = a2a.Task(id="task", context_id=service.session_id, status=a2a.TaskStatus(state=a2a.TASK_STATE_SUBMITTED))
+    await store.save(task, context)
+    service.update_failures = [(grpc.StatusCode.UNKNOWN, "No status received")] * 2
+    task.status.state = a2a.TASK_STATE_COMPLETED
+    await store.save(task, context)
+    assert service.update_calls == 3
+    assert service.task.status.state == a2a.TASK_STATE_COMPLETED
+
+
+async def test_update_does_not_retry_other_unknown_errors(runtime):
+    # Other UNKNOWN errors, such as an exception in the controller, still end the save.
+    service, store, _, _ = runtime
+    context = ServerCallContext()
+    task = a2a.Task(id="task", context_id=service.session_id, status=a2a.TaskStatus(state=a2a.TASK_STATE_SUBMITTED))
+    await store.save(task, context)
+    service.update_failures = [(grpc.StatusCode.UNKNOWN, "Exception calling application")]
+    task.status.state = a2a.TASK_STATE_COMPLETED
+    with pytest.raises(grpc.aio.AioRpcError) as error:
+        await store.save(task, context)
+    assert error.value.code() == grpc.StatusCode.UNKNOWN
+    assert service.update_calls == 1
 
 
 async def test_cancel_during_initial_save(runtime):

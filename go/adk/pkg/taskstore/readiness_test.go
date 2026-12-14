@@ -468,3 +468,37 @@ func TestRetryJitterWaitsBetweenHalfAndAllOfTheDelay(t *testing.T) {
 		require.LessOrEqual(t, wait, time.Second)
 	}
 }
+
+// A proxy that loses its upstream can answer HTTP 200 without a gRPC status,
+// which grpc-go reports as Unknown. The save must retry it, as it does
+// Unavailable, instead of failing the turn and leaving its task open.
+func TestTaskStoreRetriesAnHTTP200WithoutGRPCStatus(t *testing.T) {
+	t.Run("Given a proxy that answers two saves with HTTP 200 and no gRPC status, when the runtime saves a task, assert that the third attempt stores it", func(t *testing.T) {
+		store, calls := newStoreFailingUpdates(t, 2, "unexpected HTTP status code received from server: 200 (OK); malformed header: missing HTTP content-type")
+		version, err := store.Update(t.Context(), completedUpdate())
+		require.NoError(t, err)
+		require.Equal(t, sdktaskstore.TaskVersion(2), version)
+		require.EqualValues(t, 3, calls.Load())
+	})
+	t.Run("Given a proxy that answers a save with HTTP 500, when the runtime saves a task, assert that the save fails after one attempt", func(t *testing.T) {
+		store, calls := newStoreFailingUpdates(t, 1, "unexpected HTTP status code received from server: 500 (Internal Server Error)")
+		_, err := store.Update(t.Context(), completedUpdate())
+		require.Equal(t, codes.Unknown, status.Code(err))
+		require.EqualValues(t, 1, calls.Load())
+	})
+}
+
+// newStoreFailingUpdates returns a store whose first failures UpdateTask calls
+// end with Unknown and message, and a count of its UpdateTask calls.
+func newStoreFailingUpdates(t *testing.T, failures int32, message string) (*Store, *atomic.Int32) {
+	t.Helper()
+	calls := new(atomic.Int32)
+	store := newReadinessStore(t, &readinessServer{}, nil,
+		func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, options ...grpc.CallOption) error {
+			if method == runtimev1.TaskStoreService_UpdateTask_FullMethodName && calls.Add(1) <= failures {
+				return status.Error(codes.Unknown, message)
+			}
+			return invoke(ctx, method, req, reply, conn, options...)
+		})
+	return store, calls
+}
